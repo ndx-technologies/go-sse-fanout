@@ -88,7 +88,7 @@ type pod struct {
 func newPod(t *testing.T, name, namespace string, config Config) *pod {
 	t.Helper()
 	if testing.Short() {
-		t.Skip("network; redis instance;")
+		t.Skip("network; redis;")
 	}
 
 	u := os.Getenv("REDIS_URL")
