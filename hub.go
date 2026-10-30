@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"strconv"
 	"time"
 )
@@ -35,6 +36,12 @@ func (s Config) WithDefaults() Config {
 	}
 	if s.Heartbeat == 0 {
 		s.Heartbeat = 5 * time.Second
+	}
+	if s.Pod == "" {
+		s.Pod = os.Getenv("POD_NAME")
+	}
+	if s.Pod == "" {
+		s.Pod, _ = os.Hostname()
 	}
 	return s
 }
