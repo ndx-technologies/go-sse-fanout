@@ -33,9 +33,4 @@ jobs:
       - name: test
         env:
           REDIS_URL: redis://localhost:6379
-        run: go test -race -coverprofile=coverage.txt ./...
-
-      - name: codecov
-        uses: codecov/codecov-action@v5
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+        run: go test -race -cover ./...
