@@ -60,9 +60,7 @@ func (s Config) eventChannel() string {
 
 func (s Config) keyUserChannel(user string) string { return s.Channel + ":user:" + user }
 
-// Envelope is what crosses processes: the user the event is for, the name of the event, and the
-// event itself as bytes. An envelope that carries a socket is a kick, telling the socket it names
-// that another socket took the user over.
+// Envelope is what crosses processes: the user the event is for, the name of the event, and the event itself as bytes.
 type Envelope struct {
 	User    string         `json:"user"`
 	Event   string         `json:"event,omitzero"`
@@ -110,15 +108,7 @@ type PubSub interface {
 	Unlisten(ctx context.Context, channel string, listen <-chan Envelope) error
 }
 
-// Hub is one event: its channel, which every process follows, and the sockets of this process that
-// carry it.
-//
-//   - a socket this process holds is written directly;
-//   - a socket another process holds is reached through that user's channel;
-//   - a user nobody is known to hold goes to the event channel, where every process filters by the
-//     sockets it holds.
-//
-// The claim is the shortcut, the broadcast is the guarantee.
+// Hub is one event: its channel, which every process follows, and the sockets of this process that carry it.
 type Hub[K Key, T any] struct {
 	Config    Config
 	PubSub    PubSub
@@ -164,37 +154,15 @@ func (s *Hub[K, T]) Publish(ctx context.Context, users []K, value T) error {
 	for _, user := range users {
 		k := user.String()
 
-		here := s.Sockets.IsHolder(user)
-		if here {
-			s.Sockets.PublishTo(user, value)
-		}
-
-		claim, err := s.Owner.Get(ctx, k)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if here && !claim.IsZero() && claim.Pod == s.Config.Pod {
-			continue // written above, no hop needed
-		}
-
-		stale := !claim.IsZero() && claim.Pod == s.Config.Pod
-		if stale {
-			slog.WarnContext(ctx, "stale sse claim names this pod, broadcasting instead", "user", k, "event", s.Config.event)
-		}
-
 		if payload == nil {
+			var err error
 			if payload, err = json.Marshal(value); err != nil {
 				return err
 			}
 		}
 
 		envelope := Envelope{User: k, Event: s.Config.event, Payload: payload}
-		channel := s.Config.eventChannel()
-		if !claim.IsZero() && !stale {
-			channel = s.Config.keyUserChannel(k)
-		}
-		errs = append(errs, s.PubSub.Publish(ctx, channel, envelope))
+		errs = append(errs, s.PubSub.Publish(ctx, s.Config.keyUserChannel(k), envelope))
 	}
 	return errors.Join(errs...)
 }

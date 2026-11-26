@@ -32,9 +32,10 @@ type SocketClaimDB interface {
 	Release(ctx context.Context, key string, socket SocketID) error
 }
 
-// Socket is one client's SSE response connection: the claim of its user, the frames written into the
-// response, and the events riding on it. It ends when the client goes away, when another
-// socket takes the user over, or when the claim is lost — and every event ends with it.
+// Socket is one client's SSE response connection: the user's channel it follows, the frames written
+// into the response, and the events riding on it. Every socket of a user follows the same channel,
+// so every one of them receives every event. It ends when the client goes away or when a write
+// fails.
 type Socket[K Key] struct {
 	Config     Config
 	Connection PubSub
@@ -67,8 +68,7 @@ func NewSocket[K Key](config Config, connection PubSub, owner SocketClaimDB, use
 	}
 }
 
-// Subscribe takes the user over, follows the user's channel,
-// and streams into the response until the socket ends.
+// Subscribe follows the user's channel and streams into the response until the socket ends.
 // Every event must Hub.Join() the socket first: an envelope for an event that has not joined is dropped.
 func (s *Socket[K]) Subscribe(ctx context.Context) error {
 	k := s.user.String()
@@ -78,21 +78,8 @@ func (s *Socket[K]) Subscribe(ctx context.Context) error {
 		return err
 	}
 
-	socket := NewSocketID()
-	displaced, err := s.Owner.Claim(ctx, k, socket)
-	if err != nil {
-		_ = s.Connection.Unlisten(ctx, s.Config.keyUserChannel(k), channel)
-		return err
-	}
-	s.socket = socket
+	s.socket = NewSocketID()
 	s.listen = channel
-
-	if !displaced.Socket.IsZero() && displaced.Socket != socket {
-		kick := Envelope{User: k, Socket: socket}
-		if err := s.Connection.Publish(ctx, s.Config.keyUserChannel(k), kick); err != nil {
-			slog.ErrorContext(ctx, "cannot kick the displaced socket", "error", err, "user", k)
-		}
-	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
@@ -100,7 +87,7 @@ func (s *Socket[K]) Subscribe(ctx context.Context) error {
 	go s.follow(ctx, channel)
 	go s.serve(ctx)
 
-	slog.InfoContext(ctx, "sse socket subscribed", "user", k, "socket", socket.String())
+	slog.InfoContext(ctx, "sse socket subscribed", "user", k, "socket", s.socket.String())
 	return nil
 }
 
@@ -127,12 +114,8 @@ func (s *Socket[K]) write(event string, encode func(io.Writer) error) error {
 	}
 }
 
-// serve writes what the queue carries into the response, beats, and keeps the ownership alive.
 func (s *Socket[K]) serve(ctx context.Context) {
 	k := s.user.String()
-
-	renew := time.NewTicker(s.Config.Renew)
-	defer renew.Stop()
 
 	beat := time.NewTicker(s.Config.Heartbeat)
 	defer beat.Stop()
@@ -153,21 +136,6 @@ func (s *Socket[K]) serve(ctx context.Context) {
 				s.end(ctx)
 				return
 			}
-		case <-renew.C:
-			held, err := s.Owner.Refresh(ctx, k, s.socket)
-			if err != nil {
-				if ctx.Err() != nil {
-					s.end(ctx)
-					return
-				}
-				slog.ErrorContext(ctx, "cannot refresh sse ownership", "error", err, "user", k)
-				continue
-			}
-			if !held {
-				slog.InfoContext(ctx, "sse ownership lost, dropping the socket", "user", k)
-				s.end(ctx)
-				return
-			}
 		case <-beat.C:
 			if err := s.writeHeartbeat(); err != nil {
 				s.end(ctx)
@@ -177,8 +145,6 @@ func (s *Socket[K]) serve(ctx context.Context) {
 	}
 }
 
-// follow hands what the user channel carries to the events riding on the socket, and ends it when
-// another socket takes the user over.
 func (s *Socket[K]) follow(ctx context.Context, channel <-chan Envelope) {
 	k := s.user.String()
 
@@ -188,15 +154,6 @@ func (s *Socket[K]) follow(ctx context.Context, channel <-chan Envelope) {
 			return
 		case envelope, ok := <-channel:
 			if !ok {
-				return
-			}
-
-			if !envelope.Socket.IsZero() {
-				if envelope.Socket == s.socket {
-					continue
-				}
-				slog.InfoContext(ctx, "socket displaced, dropping the stream", "user", k)
-				s.end(ctx)
 				return
 			}
 
@@ -256,8 +213,6 @@ func (s *Socket[K]) writeHeartbeat() error {
 	return nil
 }
 
-// end releases the ownership, takes every event off the socket, and stops the writers. Writes hold
-// the same lock, so none of them outlives this.
 func (s *Socket[K]) end(ctx context.Context) {
 	k := s.user.String()
 
@@ -278,11 +233,6 @@ func (s *Socket[K]) end(ctx context.Context) {
 	ctx = context.WithoutCancel(ctx)
 	for _, sink := range events {
 		sink.detach(ctx)
-	}
-	if !s.socket.IsZero() {
-		if err := s.Owner.Release(ctx, k, s.socket); err != nil {
-			slog.ErrorContext(ctx, "cannot release sse ownership", "error", err, "user", k)
-		}
 	}
 	if err := s.Connection.Unlisten(ctx, s.Config.keyUserChannel(k), s.listen); err != nil {
 		slog.ErrorContext(ctx, "cannot stop following the user channel", "error", err, "user", k)

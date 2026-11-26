@@ -2,7 +2,6 @@ package ssefanout
 
 import (
 	"context"
-	"errors"
 	"io"
 	"os"
 	"strconv"
@@ -217,9 +216,9 @@ func assertAlive(t *testing.T, s *Socket[user]) {
 	}
 }
 
-// The process that holds the socket writes into the response by itself: no copy of the event
-// crosses the wire.
-func TestPublishWritesIntoTheLocalSocket(t *testing.T) {
+// A publish goes through the user's channel even when the socket is in this process, so every
+// socket of the user is on the same path.
+func TestPublishReachesTheLocalSocket(t *testing.T) {
 	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: time.Second})
 	ctx := t.Context()
 
@@ -227,13 +226,21 @@ func TestPublishWritesIntoTheLocalSocket(t *testing.T) {
 	out := &recorder{}
 	sock := socketOf(t, p, "alice", out, messages)
 
-	broker := p.broker(t, p.config.WithEvent("message").eventChannel(), p.config.keyUserChannel("alice"))
+	broker := p.broker(t, p.config.keyUserChannel("alice"))
 
 	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, out, "event: message\ndata: \"hello\"\n\n")
-	assertQuiet(t, broker)
+
+	select {
+	case m := <-broker.Channel():
+		if m.Channel != p.config.keyUserChannel("alice") {
+			t.Error("the event went to", m.Channel)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the event did not cross the wire")
+	}
 	assertAlive(t, sock)
 }
 
@@ -258,9 +265,9 @@ func TestPublishRoutesToTheOwningProcess(t *testing.T) {
 	assertQuiet(t, quiet)
 }
 
-// The claim named a process that is gone, so the publisher has no address to use and goes to the
-// event channel: the process holding the socket writes it anyway.
-func TestPublishFallsBackToTheEventChannel(t *testing.T) {
+// Publishing does not consult the claim: a socket receives the user's events even when the old
+// single-socket ownership record is gone.
+func TestPublishDoesNotNeedTheClaim(t *testing.T) {
 	namespace := newNamespace(t)
 	holder := newPod(t, "pod-a", namespace, Config{TTL: time.Minute, Renew: time.Second})
 	publisher := newPod(t, "pod-b", namespace, Config{TTL: time.Minute, Renew: time.Second})
@@ -273,55 +280,36 @@ func TestPublishFallsBackToTheEventChannel(t *testing.T) {
 	if err := holder.rdb.Del(ctx, holder.owner.Key("alice")).Err(); err != nil {
 		t.Fatal(err)
 	}
-	eventChannel := holder.config.WithEvent("message").eventChannel()
-	broker := holder.broker(t, eventChannel)
 
 	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, out, "event: message\ndata: \"hello\"\n\n")
-
-	select {
-	case m := <-broker.Channel():
-		if m.Channel != eventChannel {
-			t.Error("the fallback went to", m.Channel)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the fallback did not go to the event channel")
-	}
 }
 
-// A claim that names this pod while its socket is gone is stale, and the user channel it points at
-// reaches nobody: the event goes out as a broadcast instead of being swallowed.
-func TestPublishBroadcastsWhenTheClaimNamesThisPodWithoutASocket(t *testing.T) {
+// Every connection of a user on one process receives the event, not just one of them.
+func TestPublishReachesEverySocketOfAUserOnOneProcess(t *testing.T) {
 	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: time.Second})
 	ctx := t.Context()
 
 	messages := eventHub[string](t, p, "message")
-	if _, err := p.owner.Claim(ctx, "alice", NewSocketID()); err != nil {
-		t.Fatal(err)
-	}
-
-	eventChannel := p.config.WithEvent("message").eventChannel()
-	broker := p.broker(t, eventChannel, p.config.keyUserChannel("alice"))
+	firstOut, secondOut := &recorder{}, &recorder{}
+	first := socketOf(t, p, "alice", firstOut, messages)
+	second := socketOf(t, p, "alice", secondOut, messages)
 
 	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
 		t.Fatal(err)
 	}
 
-	select {
-	case m := <-broker.Channel():
-		if m.Channel != eventChannel {
-			t.Error("the event went to", m.Channel)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("a stale claim naming this pod swallowed the event")
-	}
+	frame := "event: message\ndata: \"hello\"\n\n"
+	waitFor(t, firstOut, frame)
+	waitFor(t, secondOut, frame)
+	assertAlive(t, first)
+	assertAlive(t, second)
 }
 
-// One call, two users: the one this process holds is written straight into its response, the one
-// another process holds takes the hop. Both receive the event, and neither receives it twice.
-func TestPublishWritesOneUserLocallyAndTheOtherThroughRedis(t *testing.T) {
+// One call, two users on different processes: both receive the event over Redis.
+func TestPublishReachesUsersOnDifferentProcesses(t *testing.T) {
 	namespace := newNamespace(t)
 	here := newPod(t, "pod-a", namespace, Config{TTL: time.Minute, Renew: time.Second})
 	there := newPod(t, "pod-b", namespace, Config{TTL: time.Minute, Renew: time.Second})
@@ -343,72 +331,87 @@ func TestPublishWritesOneUserLocallyAndTheOtherThroughRedis(t *testing.T) {
 	waitFor(t, thereOut, frame)
 }
 
-// Nobody is known to hold the user, so the publisher has no address to use: it writes into the
-// response it can see and broadcasts as well. The response gets the event twice, because the
-// delivery is at least once rather than silently lost.
-func TestPublishWithoutTheClaimWritesTwice(t *testing.T) {
-	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: time.Second})
+// One user, two processes: every socket gets the event exactly once. This is the case a web tab
+// and a phone create, and neither connection may take the other one down.
+func TestPublishReachesEverySocketOfAUserAcrossProcesses(t *testing.T) {
+	namespace := newNamespace(t)
+	first := newPod(t, "pod-a", namespace, Config{TTL: time.Minute, Renew: time.Second})
+	second := newPod(t, "pod-b", namespace, Config{TTL: time.Minute, Renew: time.Second})
+	publisher := newPod(t, "pod-c", namespace, Config{TTL: time.Minute, Renew: time.Second})
 	ctx := t.Context()
 
-	messages := eventHub[string](t, p, "message")
-	out := &recorder{}
-	socketOf(t, p, "alice", out, messages)
+	firstOut, secondOut := &recorder{}, &recorder{}
+	firstSocket := socketOf(t, first, "alice", firstOut, eventHub[string](t, first, "message"))
+	secondSocket := socketOf(t, second, "alice", secondOut, eventHub[string](t, second, "message"))
+	messages := eventHub[string](t, publisher, "message")
 
-	if err := p.rdb.Del(ctx, p.owner.Key("alice")).Err(); err != nil {
-		t.Fatal(err)
-	}
 	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
 		t.Fatal(err)
 	}
 
 	frame := "event: message\ndata: \"hello\"\n\n"
-	waitFor(t, out, frame+frame)
-
+	waitFor(t, firstOut, frame)
+	waitFor(t, secondOut, frame)
 	time.Sleep(300 * time.Millisecond)
-	if got := out.body(); got != frame+frame {
-		t.Error("got", got, "want", frame+frame)
+	if firstOut.body() != frame || secondOut.body() != frame {
+		t.Errorf("got %q and %q, want one frame each", firstOut.body(), secondOut.body())
 	}
+	assertAlive(t, firstSocket)
+	assertAlive(t, secondSocket)
 }
 
-// A client that connects again without closing the first stream: the new socket takes the user
-// over, the displaced one is told to stop, and only the new one receives.
-func TestTakeOverEndsTheDisplacedSocket(t *testing.T) {
+// A second connection for the same user does not displace the first one.
+func TestSubscribingAgainKeepsTheFirstSocket(t *testing.T) {
 	namespace := newNamespace(t)
 	first := newPod(t, "pod-a", namespace, Config{TTL: time.Minute, Renew: time.Second})
 	second := newPod(t, "pod-b", namespace, Config{TTL: time.Minute, Renew: time.Second})
 	ctx := t.Context()
 
-	displaced := socketOf(t, first, "alice", &recorder{}, eventHub[string](t, first, "message"))
+	firstOut := &recorder{}
+	firstSocket := socketOf(t, first, "alice", firstOut, eventHub[string](t, first, "message"))
 
-	takenOut := &recorder{}
-	taken := eventHub[string](t, second, "message")
-	socketOf(t, second, "alice", takenOut, taken)
+	secondOut := &recorder{}
+	secondSocket := socketOf(t, second, "alice", secondOut, eventHub[string](t, second, "message"))
 
-	assertEnds(t, displaced)
+	assertAlive(t, firstSocket)
+	assertAlive(t, secondSocket)
 
-	if err := taken.Publish(ctx, []user{"alice"}, "hello"); err != nil {
+	messages := eventHub[string](t, second, "message")
+	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, takenOut, "event: message\ndata: \"hello\"\n\n")
+
+	frame := "event: message\ndata: \"hello\"\n\n"
+	waitFor(t, firstOut, frame)
+	waitFor(t, secondOut, frame)
 }
 
-// The response is one, so one kick ends every event riding on it, not just the event whose claim
-// was taken over.
-func TestKickEndsEveryEventOfTheSocket(t *testing.T) {
+// Both sockets carry every event of the user, not just the event whose channel was published last.
+func TestEveryEventOfAUserReachesEverySocket(t *testing.T) {
 	namespace := newNamespace(t)
 	first := newPod(t, "pod-a", namespace, Config{TTL: time.Minute, Renew: time.Second})
 	second := newPod(t, "pod-b", namespace, Config{TTL: time.Minute, Renew: time.Second})
+	ctx := t.Context()
 
 	messages := eventHub[string](t, first, "message")
 	tasks := eventHub[string](t, first, "task")
-	sock := socketOf(t, first, "alice", &recorder{}, messages, tasks)
+	firstOut, secondOut := &recorder{}, &recorder{}
+	firstSocket := socketOf(t, first, "alice", firstOut, messages, tasks)
+	secondSocket := socketOf(t, second, "alice", secondOut, eventHub[string](t, second, "message"), eventHub[string](t, second, "task"))
 
-	socketOf(t, second, "alice", &recorder{}, eventHub[string](t, second, "message"))
-
-	assertEnds(t, sock)
-	if messages.Sockets.IsHolder("alice") || tasks.Sockets.IsHolder("alice") {
-		t.Error("an event outlived the socket")
+	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
+		t.Fatal(err)
 	}
+	if err := tasks.Publish(ctx, []user{"alice"}, "work"); err != nil {
+		t.Fatal(err)
+	}
+
+	messageFrame := "event: message\ndata: \"hello\"\n\n"
+	taskFrame := "event: task\ndata: \"work\"\n\n"
+	waitFor(t, firstOut, messageFrame+taskFrame)
+	waitFor(t, secondOut, messageFrame+taskFrame)
+	assertAlive(t, firstSocket)
+	assertAlive(t, secondSocket)
 }
 
 // The response stays silent until the first frame or beat reaches it, and a proxy in front of it
@@ -446,86 +449,93 @@ func TestSocketWritesTheHeartbeat(t *testing.T) {
 	}
 }
 
-// refreshFailure is an owner whose refresher is down: the claim cannot be extended, which is not a
-// reason for the response to go quiet as well.
-type refreshFailure struct {
-	OwnerRedis
+// ownerThatPanics is an old single-socket owner that must never be consulted again.
+type ownerThatPanics struct{}
+
+func (ownerThatPanics) Claim(context.Context, string, SocketID) (SocketClaim, error) {
+	panic("the socket claimed the user")
 }
 
-func (refreshFailure) Refresh(context.Context, string, SocketID) (bool, error) {
-	return false, errors.New("the refresher is down")
+func (ownerThatPanics) Refresh(context.Context, string, SocketID) (bool, error) {
+	panic("the socket refreshed a claim")
 }
 
-// The claim refresh and the beats are separate: a refresh that fails leaves the beats coming, so
-// the client does not read a live stream as a dead one.
-func TestSocketKeepsBeatingWhenTheClaimCannotBeRefreshed(t *testing.T) {
-	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: 200 * time.Millisecond, Heartbeat: 50 * time.Millisecond})
+func (ownerThatPanics) Release(context.Context, string, SocketID) error {
+	panic("the socket released a claim")
+}
+
+// A socket follows the user channel and never claims the user, so the ownership API is untouched.
+func TestSocketDoesNotClaimTheUser(t *testing.T) {
+	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: 200 * time.Millisecond, Heartbeat: time.Hour})
+	ctx := t.Context()
 
 	messages := eventHub[string](t, p, "message")
 	out := &recorder{}
-	sock := NewSocket(p.config, p.connection, refreshFailure{OwnerRedis: p.owner}, user("alice"), out)
+	sock := NewSocket(p.config, p.connection, ownerThatPanics{}, user("alice"), out)
 	messages.Join(user("alice"), sock)
 	if err := sock.Subscribe(p.ctx); err != nil {
 		t.Fatal(err)
 	}
 	p.sockets = append(p.sockets, sock)
 
-	time.Sleep(400 * time.Millisecond)
-
-	if got := strings.Count(out.String(), string(heartbeat)); got < 3 {
-		t.Error("got", got, "heartbeats while the claim could not be refreshed, want the beats to keep coming")
+	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
+		t.Fatal(err)
 	}
+	waitFor(t, out, "event: message\ndata: \"hello\"\n\n")
 	assertAlive(t, sock)
 }
 
-// The claim is a lease, so the holder keeps it alive: it survives its own TTL while the response
-// is open, and it goes away when the socket ends.
-func TestRefreshKeepsTheClaimAlive(t *testing.T) {
-	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: 300 * time.Millisecond, Renew: 50 * time.Millisecond})
-
-	sock := socketOf(t, p, "alice", &recorder{}, eventHub[string](t, p, "message"))
-	time.Sleep(600 * time.Millisecond)
-
-	claim, err := p.owner.Get(p.ctx, "alice")
-	if err != nil || claim.IsZero() {
-		t.Fatal("the claim expired while the socket was alive", err, claim)
-	}
-	assertAlive(t, sock)
-
-	p.cancel()
-	assertEnds(t, sock)
-
-	claim, err = p.owner.Get(context.Background(), "alice")
-	if err != nil || !claim.IsZero() {
-		t.Fatal("the claim outlived the socket", err, claim)
-	}
-}
-
-// The kick is best effort, so the lease is what decides: a socket that lost the claim without
-// being kicked learns it on its next refresh and ends itself, without touching the new claim.
-func TestRefreshEndsTheSocketThatLostTheClaim(t *testing.T) {
+// An ownership record left by an older process is not a reason to stop the stream.
+func TestAStaleClaimDoesNotEndTheSocket(t *testing.T) {
 	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: 50 * time.Millisecond})
 	ctx := t.Context()
 
 	messages := eventHub[string](t, p, "message")
-	sock := socketOf(t, p, "alice", &recorder{}, messages)
+	out := &recorder{}
+	sock := socketOf(t, p, "alice", out, messages)
 
 	if _, err := p.owner.Claim(ctx, "alice", NewSocketID()); err != nil {
 		t.Fatal(err)
 	}
 
-	assertEnds(t, sock)
-	if messages.Sockets.IsHolder("alice") {
-		t.Error("the event outlived the socket")
+	assertAlive(t, sock)
+	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
+		t.Fatal(err)
 	}
-	claim, err := p.owner.Get(ctx, "alice")
-	if err != nil || claim.IsZero() {
-		t.Error("the socket released the claim of the one that took the user over", err, claim)
-	}
+	waitFor(t, out, "event: message\ndata: \"hello\"\n\n")
+	assertAlive(t, sock)
 }
 
-// The client went away without closing the stream: the first write fails, the socket ends by
-// itself, and the claim goes with it, so the next connection does not wait for the lease to expire.
+// Closing one connection of a user leaves the other connection receiving.
+func TestOneSocketEndingKeepsTheOther(t *testing.T) {
+	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: time.Second})
+	ctx := t.Context()
+
+	messages := eventHub[string](t, p, "message")
+
+	firstCtx, firstCancel := context.WithCancel(p.ctx)
+	first := NewSocket(p.config, p.connection, p.owner, user("alice"), &recorder{})
+	messages.Join(user("alice"), first)
+	if err := first.Subscribe(firstCtx); err != nil {
+		t.Fatal(err)
+	}
+	p.sockets = append(p.sockets, first)
+
+	secondOut := &recorder{}
+	second := socketOf(t, p, "alice", secondOut, messages)
+
+	firstCancel()
+	assertEnds(t, first)
+	assertAlive(t, second)
+
+	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, secondOut, "event: message\ndata: \"hello\"\n\n")
+}
+
+// The client went away without closing the stream: the first write fails and the socket ends by
+// itself, so the next connection does not have to wait for anything.
 func TestSocketEndsWhenTheClientIsGone(t *testing.T) {
 	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: 50 * time.Millisecond})
 	ctx := t.Context()
@@ -538,10 +548,6 @@ func TestSocketEndsWhenTheClientIsGone(t *testing.T) {
 	}
 
 	assertEnds(t, sock)
-	claim, err := p.owner.Get(ctx, "alice")
-	if err != nil || !claim.IsZero() {
-		t.Error("the claim outlived the client", err, claim)
-	}
 }
 
 func TestSocketDropsFramesWhenTheClientStalls(t *testing.T) {
@@ -595,9 +601,6 @@ func TestHubDropsAnEnvelopeItCannotDecode(t *testing.T) {
 	out := &recorder{}
 	sock := socketOf(t, p, "alice", out, messages)
 
-	if err := p.rdb.Del(ctx, p.owner.Key("alice")).Err(); err != nil {
-		t.Fatal(err)
-	}
 	broken := `{"user":"alice","event":"message","payload":{"a":1}}`
 	if err := p.rdb.Publish(ctx, p.config.WithEvent("message").eventChannel(), broken).Err(); err != nil {
 		t.Fatal(err)
@@ -696,35 +699,35 @@ func TestSocketIDUnmarshalTextRejectsGarbage(t *testing.T) {
 	}
 }
 
-// A client that connects again without closing the first stream, and both connections land on the
-// same pod: the new socket takes the claim over and kicks the old one, and the new one keeps
-// receiving the routed events of the user it now holds.
-func TestTakeOverOnTheSamePod(t *testing.T) {
+// A client that connects again while the first stream is still open, both on the same process:
+// neither connection takes the other one down, and both receive the user's events.
+func TestTwoSocketsOfOneUserOnOnePodBothReceive(t *testing.T) {
 	namespace := newNamespace(t)
 	holder := newPod(t, "pod-a", namespace, Config{TTL: time.Minute, Renew: time.Second})
 	publisher := newPod(t, "pod-b", namespace, Config{TTL: time.Minute, Renew: time.Second})
 	ctx := t.Context()
 
 	messages := eventHub[string](t, holder, "message")
-	displaced := socketOf(t, holder, "alice", &recorder{}, messages)
-	out := &recorder{}
-	taken := socketOf(t, holder, "alice", out, messages)
+	firstOut, secondOut := &recorder{}, &recorder{}
+	first := socketOf(t, holder, "alice", firstOut, messages)
+	second := socketOf(t, holder, "alice", secondOut, messages)
 
-	assertEnds(t, displaced)
+	assertAlive(t, first)
+	assertAlive(t, second)
 
 	published := eventHub[string](t, publisher, "message")
 	if err := published.Publish(ctx, []user{"alice"}, "hello"); err != nil {
 		t.Fatal(err)
 	}
 
-	waitFor(t, out, "event: message\ndata: \"hello\"\n\n")
-	assertAlive(t, taken)
+	frame := "event: message\ndata: \"hello\"\n\n"
+	waitFor(t, firstOut, frame)
+	waitFor(t, secondOut, frame)
 }
 
-// The process that held the user is gone: its claim is still there, and nobody follows the user
-// channel any more. A new connection takes the user over anyway, because claiming is unconditional,
-// so routing works again at once instead of waiting for the lease to expire.
-func TestNewConnectionTakesOverTheClaimOfADeadProcess(t *testing.T) {
+// An ownership record left by a process that is gone does not block a new connection: the new
+// socket follows the user channel and starts receiving at once.
+func TestANewSocketStartsWithAnOldClaimPresent(t *testing.T) {
 	namespace := newNamespace(t)
 	dead := newPod(t, "pod-dead", namespace, Config{TTL: time.Minute, Renew: time.Second})
 	live := newPod(t, "pod-live", namespace, Config{TTL: time.Minute, Renew: time.Second})
@@ -741,8 +744,8 @@ func TestNewConnectionTakesOverTheClaimOfADeadProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claim.Pod != "pod-live" {
-		t.Error("got", claim.Pod, "want pod-live")
+	if claim.Pod != "pod-dead" {
+		t.Error("the socket touched the old claim, got", claim.Pod)
 	}
 
 	messages := eventHub[string](t, dead, "message")
