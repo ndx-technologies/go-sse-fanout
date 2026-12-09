@@ -84,7 +84,7 @@ type pod struct {
 	sockets []*Socket[user]
 }
 
-func newPod(t *testing.T, name, namespace string, config Config) *pod {
+func newPod(t testing.TB, name, namespace string, config Config) *pod {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("network; redis;")
@@ -131,12 +131,12 @@ func newPod(t *testing.T, name, namespace string, config Config) *pod {
 }
 
 // newNamespace is the channel namespace two processes of one test share.
-func newNamespace(_ *testing.T) string {
+func newNamespace(_ testing.TB) string {
 	return "test:sse:" + strconv.FormatInt(time.Now().UnixNano(), 36)
 }
 
 // eventHub is one event of this process, followed.
-func eventHub[T any](t *testing.T, p *pod, name string) *Hub[user, T] {
+func eventHub[T any](t testing.TB, p *pod, name string) *Hub[user, T] {
 	t.Helper()
 
 	hub := NewHub[user, T](p.config.WithEvent(name), p.connection, p.owner, parseUser)
@@ -147,7 +147,7 @@ func eventHub[T any](t *testing.T, p *pod, name string) *Hub[user, T] {
 }
 
 // socketOf is one client of this process: a response, the user it holds, and the events it carries.
-func socketOf(t *testing.T, p *pod, who user, out io.Writer, hubs ...*Hub[user, string]) *Socket[user] {
+func socketOf(t testing.TB, p *pod, who user, out io.Writer, hubs ...*Hub[user, string]) *Socket[user] {
 	t.Helper()
 
 	socket := NewSocket(p.config, p.connection, p.owner, who, out)
@@ -216,8 +216,8 @@ func assertAlive(t *testing.T, s *Socket[user]) {
 	}
 }
 
-// A publish goes through the user's channel even when the socket is in this process, so every
-// socket of the user is on the same path.
+// The socket of this process is written directly, and the copy still goes through the user's
+// channel for the other processes.
 func TestPublishReachesTheLocalSocket(t *testing.T) {
 	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: time.Second})
 	ctx := t.Context()
@@ -242,6 +242,73 @@ func TestPublishReachesTheLocalSocket(t *testing.T) {
 		t.Fatal("the event did not cross the wire")
 	}
 	assertAlive(t, sock)
+}
+
+// The local socket is written once: the direct write and the copy from Redis are the same
+// delivery, so the second one is skipped. Real Redis and its Pub/Sub carry the copy.
+func TestPublishOverRedisWritesTheLocalSocketOnce(t *testing.T) {
+	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: time.Second})
+	ctx := t.Context()
+
+	const frame = "event: message\ndata: \"hello\"\n\n"
+
+	messages := eventHub[string](t, p, "message")
+	out := &recorder{}
+	socketOf(t, p, "alice", out, messages)
+	broker := p.broker(t, p.config.keyUserChannel("alice"))
+
+	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
+		t.Fatal(err)
+	}
+
+	// the copy crossed the wire, so the socket had the chance to write it a second time
+	select {
+	case <-broker.Channel():
+	case <-time.After(3 * time.Second):
+		t.Fatal("the event did not cross the wire")
+	}
+
+	waitFor(t, out, frame)
+	time.Sleep(300 * time.Millisecond)
+	if got := out.body(); got != frame {
+		t.Errorf("wrote %q, want exactly one frame", got)
+	}
+}
+
+// Another process republishes the same envelope through Redis: the socket that already wrote its
+// id does not write it a second time, whichever process it came from.
+func TestPublishSkipsTheSameEnvelopeFromAnotherProcess(t *testing.T) {
+	p := newPod(t, "pod-a", newNamespace(t), Config{TTL: time.Minute, Renew: time.Second})
+	ctx := t.Context()
+
+	const frame = "event: message\ndata: \"hello\"\n\n"
+
+	messages := eventHub[string](t, p, "message")
+	out := &recorder{}
+	socketOf(t, p, "alice", out, messages)
+	broker := p.broker(t, p.config.keyUserChannel("alice"))
+
+	if err := messages.Publish(ctx, []user{"alice"}, "hello"); err != nil {
+		t.Fatal(err)
+	}
+
+	var envelope string
+	select {
+	case m := <-broker.Channel():
+		envelope = m.Payload
+	case <-time.After(3 * time.Second):
+		t.Fatal("the envelope did not cross the wire")
+	}
+	waitFor(t, out, frame)
+
+	// the other process sends the same envelope again, with the same id
+	if err := p.rdb.Publish(ctx, p.config.keyUserChannel("alice"), envelope).Err(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := out.body(); got != frame {
+		t.Errorf("wrote %q, want one frame", got)
+	}
 }
 
 // Another process holds the socket: the event goes to that user's channel, where only the holder
@@ -554,10 +621,10 @@ func TestSocketDropsFramesWhenTheClientStalls(t *testing.T) {
 	socket := &Socket[user]{frames: make(chan frame, 1), done: make(chan struct{})}
 	encode := func(io.Writer) error { return nil }
 
-	if err := socket.write("message", encode); err != nil {
+	if err := socket.write(0, "message", encode); err != nil {
 		t.Fatal(err)
 	}
-	if err := socket.write("message", encode); err != nil {
+	if err := socket.write(0, "message", encode); err != nil {
 		t.Error("a full queue returned an error", err)
 	}
 	if len(socket.frames) != 1 {
@@ -565,7 +632,7 @@ func TestSocketDropsFramesWhenTheClientStalls(t *testing.T) {
 	}
 
 	close(socket.done)
-	if err := socket.write("message", encode); err != nil {
+	if err := socket.write(0, "message", encode); err != nil {
 		t.Error("writing to an ended socket returned an error", err)
 	}
 }

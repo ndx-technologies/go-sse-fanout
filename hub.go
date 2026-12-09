@@ -9,9 +9,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	mathrand "math/rand/v2"
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/ndx-technologies/snowflake"
 )
 
 type Config struct {
@@ -62,11 +65,16 @@ func (s Config) keyUserChannel(user string) string { return s.Channel + ":user:"
 
 // Envelope is what crosses processes: the user the event is for, the name of the event, and the event itself as bytes.
 type Envelope struct {
+	ID      envelopeID     `json:"id,omitzero"`
 	User    string         `json:"user"`
 	Event   string         `json:"event,omitzero"`
 	Socket  SocketID       `json:"socket,omitzero"`
 	Payload jsontext.Value `json:"payload,omitzero"`
 }
+
+type envelopeID uint64
+
+func (s envelopeID) isZero() bool { return s == 0 }
 
 type SocketID uint64
 
@@ -132,6 +140,10 @@ func NewHub[K Key, T any](
 	}
 }
 
+var generator = snowflake.NewGenerator(uint16(mathrand.Uint64()))
+
+func (s *Hub[K, T]) newEnvelopeID() envelopeID { return envelopeID(generator.Next()) }
+
 func (s *Hub[K, T]) Start(ctx context.Context) error {
 	channel, err := s.PubSub.Listen(ctx, s.Config.eventChannel())
 	if err != nil {
@@ -161,8 +173,13 @@ func (s *Hub[K, T]) Publish(ctx context.Context, users []K, value T) error {
 			}
 		}
 
-		envelope := Envelope{User: k, Event: s.Config.event, Payload: payload}
-		errs = append(errs, s.PubSub.Publish(ctx, s.Config.keyUserChannel(k), envelope))
+		e := Envelope{ID: s.newEnvelopeID(), User: k, Event: s.Config.event, Payload: payload}
+
+		if s.Sockets.IsHolder(user) {
+			s.Sockets.publishByEnvelopeID(user, value, e.ID)
+		}
+
+		errs = append(errs, s.PubSub.Publish(ctx, s.Config.keyUserChannel(k), e))
 	}
 	return errors.Join(errs...)
 }
@@ -207,7 +224,7 @@ type hubSink[K Key, T any] struct {
 }
 
 func (s *hubSink[K, T]) Write(value T) error {
-	return s.socket.write(s.event, func(w io.Writer) error { return json.MarshalWrite(w, value) })
+	return s.socket.write(0, s.event, func(w io.Writer) error { return json.MarshalWrite(w, value) })
 }
 
 func (s *hubSink[K, T]) write(envelope Envelope) error {
@@ -215,7 +232,11 @@ func (s *hubSink[K, T]) write(envelope Envelope) error {
 	if err := json.Unmarshal(envelope.Payload, &value); err != nil {
 		return err
 	}
-	return s.Write(value)
+	return s.socket.write(envelope.ID, s.event, func(w io.Writer) error { return json.MarshalWrite(w, value) })
+}
+
+func (s *hubSink[K, T]) writeValue(id envelopeID, value T) error {
+	return s.socket.write(id, s.event, func(w io.Writer) error { return json.MarshalWrite(w, value) })
 }
 
 func (s *hubSink[K, T]) detach(_ context.Context) { s.hub.Sockets.UnSubscribe(s.user, s) }

@@ -10,18 +10,15 @@ import (
 
 var heartbeat = []byte(": heartbeat\n\n")
 
-// eventSink is one event riding on one socket.
+const writtenWindow = 256
+
 type eventSink interface {
-	// write hands the socket an event that arrived from another process: the payload is decoded as
-	// this event's own type and then encoded into the response like a local one.
 	write(envelope Envelope) error
-	// detach removes the event from the socket, and the socket from the event.
 	detach(ctx context.Context)
 }
 
-// frame is one event on its way into the response: its name, and the value of that event's own
-// type, kept native until it is encoded into the response.
 type frame struct {
+	id     envelopeID
 	event  string
 	encode func(io.Writer) error
 }
@@ -48,6 +45,9 @@ type Socket[K Key] struct {
 
 	frames chan frame
 	events map[string]eventSink
+
+	written   [writtenWindow]envelopeID
+	writtenAt int
 
 	mu     sync.Mutex
 	ended  bool
@@ -100,13 +100,11 @@ func (s *Socket[K]) attach(event string, sink eventSink) {
 	s.events[event] = sink
 }
 
-// write queues one event. The encoder carries the value natively: no marshalled bytes are made
-// here, and the frame is encoded straight into the response when it is written.
-func (s *Socket[K]) write(event string, encode func(io.Writer) error) error {
+func (s *Socket[K]) write(id envelopeID, event string, encode func(io.Writer) error) error {
 	select {
 	case <-s.done:
 		return nil
-	case s.frames <- frame{event: event, encode: encode}:
+	case s.frames <- frame{id: id, event: event, encode: encode}:
 		return nil
 	default:
 		slog.Warn("dropping event for slow socket", "user", s.user.String(), "event", event)
@@ -182,6 +180,9 @@ func (s *Socket[K]) writeFrame(f frame) error {
 	if s.ended {
 		return nil
 	}
+	if !f.id.isZero() && s.writtenBefore(f.id) {
+		return nil
+	}
 	if _, err := io.WriteString(s.out, "event: "+f.event+"\ndata: "); err != nil {
 		return err
 	}
@@ -194,7 +195,24 @@ func (s *Socket[K]) writeFrame(f frame) error {
 	if flusher, ok := s.out.(interface{ Flush() }); ok {
 		flusher.Flush()
 	}
+	if !f.id.isZero() {
+		s.setWritten(f.id)
+	}
 	return nil
+}
+
+func (s *Socket[K]) writtenBefore(id envelopeID) bool {
+	for _, written := range s.written {
+		if written == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Socket[K]) setWritten(id envelopeID) {
+	s.written[s.writtenAt] = id
+	s.writtenAt = (s.writtenAt + 1) % len(s.written)
 }
 
 func (s *Socket[K]) writeHeartbeat() error {
