@@ -49,7 +49,7 @@ type Socket[K Key] struct {
 	written   [writtenWindow]envelopeID
 	writtenAt int
 
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	ended  bool
 	done   chan struct{}
 	cancel context.CancelFunc
@@ -168,8 +168,8 @@ func (s *Socket[K]) follow(ctx context.Context, channel <-chan Envelope) {
 }
 
 func (s *Socket[K]) event(name string) eventSink {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.events[name]
 }
 

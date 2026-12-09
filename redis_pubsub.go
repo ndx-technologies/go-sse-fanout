@@ -14,7 +14,7 @@ import (
 type RedisPubSub struct {
 	db *redis.Client
 
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	sub         *redis.PubSub
 	subscribers map[string][]chan Envelope // channel name to the local channels of this process
 }
@@ -107,8 +107,8 @@ func (c *RedisPubSub) receive(ctx context.Context, sub *redis.PubSub) {
 }
 
 func (c *RedisPubSub) deliver(channel string, envelope Envelope) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 
 	for _, ch := range c.subscribers[channel] {
 		select {
