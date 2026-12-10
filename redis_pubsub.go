@@ -78,6 +78,14 @@ func (c *RedisPubSub) Unlisten(ctx context.Context, channel string, listen <-cha
 	return c.sub.Unsubscribe(ctx, channel)
 }
 
+func (c *RedisPubSub) NumSubscribers(ctx context.Context, channel string) (int, error) {
+	counts, err := c.db.PubSubNumSub(ctx, channel).Result()
+	if err != nil {
+		return 0, err
+	}
+	return int(counts[channel]), nil
+}
+
 func (c *RedisPubSub) Publish(ctx context.Context, channel string, envelope Envelope) error {
 	payload, err := json.Marshal(envelope)
 	if err != nil {

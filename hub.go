@@ -159,6 +159,27 @@ func (s *Hub[K, T]) Join(user K, sock *Socket[K]) {
 	sock.attach(s.Config.event, sink)
 }
 
+type SubscriberCounter interface {
+	NumSubscribers(ctx context.Context, channel string) (int, error)
+}
+
+var ErrNoSubscriberCounter = errors.New("sse: the transport does not count the subscribers of a channel")
+
+func (s *Hub[K, T]) IsConnected(ctx context.Context, user K) (bool, error) {
+	if s.Sockets.IsHolder(user) {
+		return true, nil
+	}
+	counter, ok := s.PubSub.(SubscriberCounter)
+	if !ok {
+		return false, ErrNoSubscriberCounter
+	}
+	subscribers, err := counter.NumSubscribers(ctx, s.Config.keyUserChannel(user.String()))
+	if err != nil {
+		return false, err
+	}
+	return subscribers > 0, nil
+}
+
 func (s *Hub[K, T]) Publish(ctx context.Context, users []K, value T) error {
 	var errs []error
 	var payload jsontext.Value
